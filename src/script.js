@@ -7,6 +7,9 @@ import { inject } from "@vercel/analytics";
 import starsVertexShader from "./shaders/stars/vertex.glsl";
 import starsFragmentShader from "./shaders/stars/fragment.glsl";
 
+import shootingStarsVertexShader from "./shaders/shootingStars/vertex.glsl";
+import shootingStarsFragmentShader from "./shaders/shootingStars/fragment.glsl";
+
 import noisesVertexShader from "./shaders/noises/vertex.glsl";
 import noisesFragmentShader from "./shaders/noises/fragment.glsl";
 
@@ -25,19 +28,40 @@ import blackHoleDistortionMaskFragmentShader from "./shaders/blackHoleDistortion
 import blackHoleFinalSceneVertexShader from "./shaders/finalScene/vertex.glsl";
 import blackHoleFinalSceneFragmentShader from "./shaders/finalScene/fragment.glsl";
 
-import bloomDownsampleFragmentShader from "./shaders/bloom/downsampleFragment.glsl";
-import bloomUpsampleFragmentShader from "./shaders/bloom/upsampleFragment.glsl";
-
 import nebulaVertexShader from "./shaders/nebula/vertex.glsl";
 import nebulaFragmentShader from "./shaders/nebula/fragment.glsl";
 
 inject();
 
-//? Mobile or Tablet Detection
-const isMobile =
-    (/Android|iPhone|iPod|Mobi/i.test(navigator.userAgent) ||
-        window.matchMedia("(pointer: coarse)").matches) &&
-    Math.min(window.innerWidth, window.innerHeight) <= 768;
+//? 3-Tier Device Detection (PC / Tablet / Mobile)
+const detectDeviceTier = () => {
+    const ua = navigator.userAgent || "";
+    const isCoarse = window.matchMedia("(pointer: coarse)").matches;
+    const minDim = Math.min(window.innerWidth, window.innerHeight);
+
+    const isPhoneUA = /iPhone|iPod|Android.*Mobile|Windows Phone|Mobi/i.test(ua);
+    const isTabletUA =
+        /iPad|Android(?!.*Mobile)|Tablet/i.test(ua) ||
+        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+    if (isPhoneUA || minDim <= 540 || (isCoarse && minDim < 600)) {
+        return "mobile";
+    }
+    if (isTabletUA || window.innerWidth <= 1000 || (isCoarse && minDim <= 960)) {
+        return "tablet";
+    }
+    return "pc";
+};
+
+const deviceTier = detectDeviceTier();
+const isMobile = deviceTier === "mobile";
+const isTablet = deviceTier === "tablet";
+
+const getMaxPixelRatio = (tier) => {
+    if (tier === "mobile") return 1.25;
+    if (tier === "tablet") return 1.5;
+    return 2.0;
+};
 
 //? UI Parameters
 const params = {
@@ -45,6 +69,20 @@ const params = {
     starsColorIntensity: 0.88,
     starsTwinkleStrength: 0.45,
     starsTwinkleSpeed: 1.6,
+
+    shootingStarsEnabled: true,
+    shootingStarInterval: 4.2,
+    shootingStarBurstChance: 0.32,
+    shootingStarSpeed: 0.32,
+    shootingStarSpeedRandomness: 0.55,
+    shootingStarArcLength: 0.30,
+    shootingStarArcRandomness: 0.55,
+    shootingStarTrailFade: 1.60,
+    shootingStarHeadSize: 0.6,
+    shootingStarBrightness: 0.65,
+    shootingStarHeadColor: "#b675bb",
+    shootingStarTailColor: "#001edd",
+
     particlesSize: isMobile ? 53.2 : 39.2,
 
     brightness: isMobile ? 3.1 : 6.0,
@@ -58,12 +96,6 @@ const params = {
     distortionStrength: 2.0,
     distortionRadius: 0.2,
     distortionInnerValue: 1.4,
-
-    filmicStrength: 0.22,
-    redshiftStrength: 0.35,
-    glowStrength: 0.15,
-    glowRadius: 1.0,
-    glowThreshold: isMobile ? 0.82 : 2.04,
 
     nebulaColorA: "#ab81ff",
     nebulaColorB: "#db4298",
@@ -91,7 +123,7 @@ const finalScene = new THREE.Scene();
 const sizes = {
     width: window.innerWidth,
     height: window.innerHeight,
-    pixelRatio: Math.min(window.devicePixelRatio, isMobile ? 1.25 : 2),
+    pixelRatio: Math.min(window.devicePixelRatio, getMaxPixelRatio(deviceTier)),
 };
 
 //? Cameras
@@ -174,7 +206,7 @@ const playCameraIntro = () => {
 
 //* Stars (3D Depth Shell + Astrophysical Magnitude & Spectral Seed)
 const starsGeometry = new THREE.BufferGeometry();
-const starsCount = isMobile ? 12000 : 50000;
+const starsCount = isMobile ? 12000 : isTablet ? 28000 : 50000;
 const starsPosition = new Float32Array(starsCount * 3);
 const starsMagnitude = new Float32Array(starsCount);
 const starsSeed = new Float32Array(starsCount);
@@ -218,6 +250,145 @@ const starsMaterial = new THREE.ShaderMaterial({
 const stars = new THREE.Points(starsGeometry, starsMaterial);
 stars.frustumCulled = false;
 spaceScene.add(stars);
+
+//* Shooting Stars (Instanced Spherical-Arc GLSL Ribbon with Stationary Dissolving Wake)
+const MAX_SHOOTING_STARS = isMobile ? 5 : 8;
+const ribbonLengthSegments = isMobile ? 16 : isTablet ? 22 : 28;
+const baseRibbonGeometry = new THREE.PlaneGeometry(1, 1, ribbonLengthSegments, 1);
+
+const shootingStarsGeometry = new THREE.InstancedBufferGeometry();
+shootingStarsGeometry.index = baseRibbonGeometry.index;
+shootingStarsGeometry.attributes.position = baseRibbonGeometry.attributes.position;
+shootingStarsGeometry.attributes.uv = baseRibbonGeometry.attributes.uv;
+shootingStarsGeometry.instanceCount = MAX_SHOOTING_STARS;
+baseRibbonGeometry.dispose();
+
+const ssStartDirs = new Float32Array(MAX_SHOOTING_STARS * 3);
+const ssTangentDirs = new Float32Array(MAX_SHOOTING_STARS * 3);
+const ssTimings = new Float32Array(MAX_SHOOTING_STARS * 4);
+for (let i = 0; i < MAX_SHOOTING_STARS; i++) {
+    ssStartDirs[i * 3 + 2] = -1;
+    ssTangentDirs[i * 3] = 1;
+    ssTimings[i * 4] = -100; // inactive at startup
+    ssTimings[i * 4 + 1] = 0;
+    ssTimings[i * 4 + 2] = 0;
+    ssTimings[i * 4 + 3] = 0.5;
+}
+
+const ssStartAttr = new THREE.InstancedBufferAttribute(ssStartDirs, 3);
+const ssTangentAttr = new THREE.InstancedBufferAttribute(ssTangentDirs, 3);
+const ssTimingAttr = new THREE.InstancedBufferAttribute(ssTimings, 4);
+ssStartAttr.setUsage(THREE.DynamicDrawUsage);
+ssTangentAttr.setUsage(THREE.DynamicDrawUsage);
+ssTimingAttr.setUsage(THREE.DynamicDrawUsage);
+
+shootingStarsGeometry.setAttribute("aStartDir", ssStartAttr);
+shootingStarsGeometry.setAttribute("aTangentDir", ssTangentAttr);
+shootingStarsGeometry.setAttribute("aTiming", ssTimingAttr);
+
+const shootingStarsMaterial = new THREE.ShaderMaterial({
+    vertexShader: shootingStarsVertexShader,
+    fragmentShader: shootingStarsFragmentShader,
+    uniforms: {
+        uTime: { value: 0.0 },
+        uSpeed: { value: params.shootingStarSpeed },
+        uSpeedRandomness: { value: params.shootingStarSpeedRandomness },
+        uArcLength: { value: params.shootingStarArcLength },
+        uArcRandomness: { value: params.shootingStarArcRandomness },
+        uTrailFade: { value: params.shootingStarTrailFade },
+        uHeadSize: { value: params.shootingStarHeadSize },
+        uBrightness: { value: params.shootingStarBrightness },
+        uHeadColor: { value: new THREE.Color(params.shootingStarHeadColor) },
+        uTailColor: { value: new THREE.Color(params.shootingStarTailColor) },
+    },
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+});
+
+const shootingStarsMesh = new THREE.Mesh(shootingStarsGeometry, shootingStarsMaterial);
+shootingStarsMesh.frustumCulled = false;
+shootingStarsMesh.visible = false;
+spaceScene.add(shootingStarsMesh);
+
+// Camera-aware celestial hemisphere spawner (zero allocations in render loop)
+let ssWriteCursor = 0;
+let ssActiveUntil = 0;
+let nextShootingStarTime = 1.8; // First subtle shooting star glides across as intro settles
+const _camForward = new THREE.Vector3();
+const _camRight = new THREE.Vector3();
+const _camUp = new THREE.Vector3();
+const _startDir = new THREE.Vector3();
+const _tangentDir = new THREE.Vector3();
+
+const spawnShootingStar = (currentTime, delayOffset = 0) => {
+    camera.getWorldDirection(_camForward);
+    _camRight.setFromMatrixColumn(camera.matrixWorld, 0).normalize();
+    _camUp.setFromMatrixColumn(camera.matrixWorld, 1).normalize();
+
+    // Pick an open background sky region around the black hole (outside the central disc silhouette)
+    let ox = (Math.random() - 0.5) * 1.28;
+    let oy = (Math.random() - 0.42) * 0.86;
+    const discZone = (ox * ox) / (0.42 * 0.42) + (oy * oy) / (0.22 * 0.22);
+    if (discZone < 1.0) {
+        const pushAngle = Math.atan2(oy || 0.15, ox || 0.25);
+        ox = Math.cos(pushAngle) * (0.44 + Math.random() * 0.22);
+        oy = Math.sin(pushAngle) * (0.25 + Math.random() * 0.18);
+    }
+
+    _startDir
+        .copy(_camForward)
+        .addScaledVector(_camRight, ox)
+        .addScaledVector(_camUp, oy)
+        .normalize();
+
+    // Natural diagonal meteor trajectory (graceful downward-diagonal left or right)
+    const dirSign = ox > 0.12 ? -1 : ox < -0.12 ? 1 : Math.random() < 0.5 ? 1 : -1;
+    const angle = dirSign > 0
+        ? -(0.22 + Math.random() * 0.75)
+        : Math.PI + (0.22 + Math.random() * 0.75);
+
+    _tangentDir
+        .copy(_camRight)
+        .multiplyScalar(Math.cos(angle))
+        .addScaledVector(_camUp, Math.sin(angle));
+    _tangentDir.addScaledVector(_startDir, -_tangentDir.dot(_startDir)).normalize();
+
+    const slot = ssWriteCursor;
+    ssWriteCursor = (ssWriteCursor + 1) % MAX_SHOOTING_STARS;
+
+    const i3 = slot * 3;
+    const i4 = slot * 4;
+    const spawnAt = currentTime + delayOffset;
+    const arcRand = Math.random() * 2.0 - 1.0; // independent [-1..1] for arc length
+    const speedRand = Math.random() * 2.0 - 1.0; // independent [-1..1] for flight speed
+    const seed = Math.random();
+
+    ssStartDirs[i3] = _startDir.x;
+    ssStartDirs[i3 + 1] = _startDir.y;
+    ssStartDirs[i3 + 2] = _startDir.z;
+
+    ssTangentDirs[i3] = _tangentDir.x;
+    ssTangentDirs[i3 + 1] = _tangentDir.y;
+    ssTangentDirs[i3 + 2] = _tangentDir.z;
+
+    ssTimings[i4] = spawnAt;
+    ssTimings[i4 + 1] = arcRand;
+    ssTimings[i4 + 2] = speedRand;
+    ssTimings[i4 + 3] = seed;
+
+    ssStartAttr.needsUpdate = true;
+    ssTangentAttr.needsUpdate = true;
+    ssTimingAttr.needsUpdate = true;
+
+    const maxArcScale = Math.max(0.18, 1.0 + Math.abs(arcRand) * 0.9);
+    const minSpeedScale = Math.max(0.22, 1.0 - Math.abs(speedRand) * 0.9);
+    const maxFlight = (params.shootingStarArcLength * maxArcScale) / Math.max(params.shootingStarSpeed * minSpeedScale, 0.02);
+    const maxFade = params.shootingStarTrailFade * 1.25;
+    ssActiveUntil = Math.max(ssActiveUntil, spawnAt + maxFlight + maxFade + 0.35);
+};
 
 //? Renderer (initialized early so procedural textures bake once and dispose helpers)
 const renderer = new THREE.WebGLRenderer({
@@ -290,7 +461,7 @@ disc.rotation.x = Math.PI;
 spaceScene.add(disc);
 
 //* Black Hole Particles
-const particlesCount = isMobile ? 25000 : 70000;
+const particlesCount = isMobile ? 25000 : isTablet ? 42000 : 70000;
 const particlesGeometry = new THREE.BufferGeometry();
 const particlesPosition = new Float32Array(particlesCount * 3);
 const particlesDistance = new Float32Array(particlesCount);
@@ -387,83 +558,27 @@ const distortionRenderTarget = new THREE.WebGLRenderTarget(
     },
 );
 
-//* Dual-Kawase Ultra-Light HDR Glow Buffers (1/4 & 1/8 Resolution)
-const bloomBufferType = isMobile ? THREE.UnsignedByteType : THREE.HalfFloatType;
-const bloomDownRenderTarget = new THREE.WebGLRenderTarget(
-    Math.max(1, Math.floor(sizes.width * 0.25)),
-    Math.max(1, Math.floor(sizes.height * 0.25)),
-    {
-        minFilter: THREE.LinearFilter,
-        magFilter: THREE.LinearFilter,
-        type: bloomBufferType,
-        depthBuffer: false,
-    },
-);
-const bloomUpRenderTarget = new THREE.WebGLRenderTarget(
-    Math.max(1, Math.floor(sizes.width * 0.125)),
-    Math.max(1, Math.floor(sizes.height * 0.125)),
-    {
-        minFilter: THREE.LinearFilter,
-        magFilter: THREE.LinearFilter,
-        type: bloomBufferType,
-        depthBuffer: false,
-    },
-);
-
-const quadGeometry = new THREE.PlaneGeometry(2, 2);
-
-const bloomDownScene = new THREE.Scene();
-const bloomDownMaterial = new THREE.ShaderMaterial({
-    vertexShader: blackHoleFinalSceneVertexShader,
-    fragmentShader: bloomDownsampleFragmentShader,
-    uniforms: {
-        uInputTexture: { value: spaceRenderTarget.texture },
-        uTexelSize: { value: new THREE.Vector2(1 / spaceRenderTarget.width, 1 / spaceRenderTarget.height) },
-        uThreshold: { value: params.glowThreshold },
-    },
-    depthWrite: false,
-    depthTest: false,
-});
-bloomDownScene.add(new THREE.Mesh(quadGeometry, bloomDownMaterial));
-
-const bloomUpScene = new THREE.Scene();
-const bloomUpMaterial = new THREE.ShaderMaterial({
-    vertexShader: blackHoleFinalSceneVertexShader,
-    fragmentShader: bloomUpsampleFragmentShader,
-    uniforms: {
-        uInputTexture: { value: bloomDownRenderTarget.texture },
-        uTexelSize: { value: new THREE.Vector2(1 / bloomDownRenderTarget.width, 1 / bloomDownRenderTarget.height) },
-        uRadius: { value: params.glowRadius },
-    },
-    depthWrite: false,
-    depthTest: false,
-});
-bloomUpScene.add(new THREE.Mesh(quadGeometry, bloomUpMaterial));
-
-//* Final Composition Scene (Gravitational Lensing + Filmic HDR + Redshift + Soft Glow)
+//* Final Composition Scene (Gravitational Lensing)
+const finalGeometry = new THREE.PlaneGeometry(2, 2);
 const finalMaterial = new THREE.ShaderMaterial({
     vertexShader: blackHoleFinalSceneVertexShader,
     fragmentShader: blackHoleFinalSceneFragmentShader,
     uniforms: {
         uSpaceTexture: { value: spaceRenderTarget.texture },
         uDistortionTexture: { value: distortionRenderTarget.texture },
-        uBloomTexture: { value: bloomUpRenderTarget.texture },
         uBlackHolePosition: { value: new THREE.Vector2(0.5, 0.5) },
         uDistortionStrength: { value: params.distortionStrength },
-        uFilmicStrength: { value: params.filmicStrength },
-        uRedshiftStrength: { value: params.redshiftStrength },
-        uGlowStrength: { value: params.glowStrength },
     },
     depthWrite: false,
     depthTest: false,
 });
-const finalMesh = new THREE.Mesh(quadGeometry, finalMaterial);
+const finalMesh = new THREE.Mesh(finalGeometry, finalMaterial);
 finalScene.add(finalMesh);
 
 //? Nebula (2:1 Equirectangular Bake Matching 360° Sphere Proportions)
 const nebulaRenderTarget = new THREE.WebGLRenderTarget(
-    isMobile ? 1024 : 2048,
-    isMobile ? 512 : 1024,
+    isMobile ? 1024 : isTablet ? 1536 : 2048,
+    isMobile ? 512 : isTablet ? 768 : 1024,
     {
         generateMipmaps: false,
         minFilter: THREE.LinearFilter,
@@ -509,7 +624,7 @@ bakeNebula();
 //? Lazy-Loaded Debug UI (#debug) — Keeps Main Production Bundle Lean & Clean
 let stats = null;
 let pane = null;
-const perfStats = { drawCalls: 0, triangles: 0 };
+const perfStats = { tier: deviceTier.toUpperCase(), drawCalls: 0, triangles: 0 };
 
 const initDebugUI = async () => {
     if (pane) return;
@@ -525,6 +640,7 @@ const initDebugUI = async () => {
     pane = new Pane({ title: "Settings", expanded: false });
 
     const perfFolder = pane.addFolder({ title: "GPU Telemetry" });
+    perfFolder.addBinding(perfStats, "tier", { label: "Device Tier", readonly: true });
     perfFolder.addBinding(perfStats, "drawCalls", { label: "Draw Calls", readonly: true, format: (v) => v.toFixed(0) });
     perfFolder.addBinding(perfStats, "triangles", { label: "Triangles", readonly: true, format: (v) => v.toFixed(0) });
 
@@ -578,6 +694,52 @@ const initDebugUI = async () => {
         starsMaterial.uniforms.uTwinkleSpeed.value = ev.value;
     });
 
+    const shootingFolder = pane.addFolder({ title: "Shooting Stars" });
+    shootingFolder.addBinding(params, "shootingStarsEnabled", { label: "Enabled" }).on("change", (ev) => {
+        if (!ev.value) shootingStarsMesh.visible = false;
+    });
+    shootingFolder.addBinding(params, "shootingStarInterval", { label: "Spawn Every (s)", min: 0.4, max: 12.0, step: 0.1 }).on("change", (ev) => {
+        nextShootingStarTime = Math.min(nextShootingStarTime, clock.getElapsed() + ev.value);
+    });
+    shootingFolder.addBinding(params, "shootingStarBurstChance", { label: "Burst Chance", min: 0.0, max: 1.0, step: 0.01 });
+    shootingFolder.addBinding(params, "shootingStarSpeed", { label: "Flight Speed", min: 0.08, max: 2.0, step: 0.01 }).on("change", (ev) => {
+        shootingStarsMaterial.uniforms.uSpeed.value = ev.value;
+        ssActiveUntil = Math.max(ssActiveUntil, clock.getElapsed() + params.shootingStarTrailFade * 1.4 + (params.shootingStarArcLength * 1.9) / Math.max(ev.value * 0.22, 0.02));
+    });
+    shootingFolder.addBinding(params, "shootingStarSpeedRandomness", { label: "Speed Random", min: 0.0, max: 0.9, step: 0.01 }).on("change", (ev) => {
+        shootingStarsMaterial.uniforms.uSpeedRandomness.value = ev.value;
+        ssActiveUntil = Math.max(ssActiveUntil, clock.getElapsed() + params.shootingStarTrailFade * 1.4 + (params.shootingStarArcLength * 1.9) / Math.max(params.shootingStarSpeed * (1.0 - ev.value), 0.02));
+    });
+    shootingFolder.addBinding(params, "shootingStarArcLength", { label: "Arc Length", min: 0.05, max: 0.9, step: 0.01 }).on("change", (ev) => {
+        shootingStarsMaterial.uniforms.uArcLength.value = ev.value;
+        ssActiveUntil = Math.max(ssActiveUntil, clock.getElapsed() + params.shootingStarTrailFade * 1.4 + (ev.value * 1.9) / Math.max(params.shootingStarSpeed * 0.22, 0.02));
+    });
+    shootingFolder.addBinding(params, "shootingStarArcRandomness", { label: "Arc Random", min: 0.0, max: 0.9, step: 0.01 }).on("change", (ev) => {
+        shootingStarsMaterial.uniforms.uArcRandomness.value = ev.value;
+        ssActiveUntil = Math.max(ssActiveUntil, clock.getElapsed() + params.shootingStarTrailFade * 1.4 + (params.shootingStarArcLength * (1.0 + ev.value)) / Math.max(params.shootingStarSpeed * 0.22, 0.02));
+    });
+    shootingFolder.addBinding(params, "shootingStarTrailFade", { label: "Trail Fade (s)", min: 0.2, max: 4.5, step: 0.05 }).on("change", (ev) => {
+        shootingStarsMaterial.uniforms.uTrailFade.value = ev.value;
+        ssActiveUntil = Math.max(ssActiveUntil, clock.getElapsed() + ev.value * 1.4 + 0.5);
+    });
+    shootingFolder.addBinding(params, "shootingStarHeadSize", { label: "Star Size", min: 0.1, max: 6.0, step: 0.05 }).on("change", (ev) => {
+        shootingStarsMaterial.uniforms.uHeadSize.value = ev.value;
+    });
+    shootingFolder.addBinding(params, "shootingStarBrightness", { label: "Brightness", min: 0.2, max: 4.0, step: 0.05 }).on("change", (ev) => {
+        shootingStarsMaterial.uniforms.uBrightness.value = ev.value;
+    });
+    shootingFolder.addBinding(params, "shootingStarHeadColor", { label: "Head Color" }).on("change", (ev) => {
+        shootingStarsMaterial.uniforms.uHeadColor.value.set(ev.value);
+    });
+    shootingFolder.addBinding(params, "shootingStarTailColor", { label: "Tail Color" }).on("change", (ev) => {
+        shootingStarsMaterial.uniforms.uTailColor.value.set(ev.value);
+    });
+    shootingFolder.addButton({ title: "Yıldız Kaydır (Trigger)" }).on("click", () => {
+        params.shootingStarsEnabled = true;
+        pane.refresh();
+        spawnShootingStar(clock.getElapsed());
+    });
+
     const nebulaFolder = pane.addFolder({ title: "Nebula" });
     nebulaFolder.addBinding(params, "nebulaColorA", { label: "Color A" }).on("change", (ev) => {
         nebulaMaterial.uniforms.uColorA.value.set(ev.value);
@@ -600,23 +762,6 @@ const initDebugUI = async () => {
     discMaterialFolder.addBinding(discMaterial.uniforms.uDopplerStrength, "value", { label: "Doppler Strength", min: 0.0, max: 1.0, step: 0.01 });
     discMaterialFolder.addBinding(discMaterial.uniforms.uDopplerColorShift, "value", { label: "Doppler Color Shift", min: 0.0, max: 1.0, step: 0.01 });
     discMaterialFolder.addBinding(discMaterial.uniforms.uSpinDirection, "value", { label: "Spin Direction", min: -1.0, max: 1.0, step: 0.01 });
-
-    const hdrFolder = pane.addFolder({ title: "HDR, Redshift & Glow" });
-    hdrFolder.addBinding(params, "filmicStrength", { label: "Filmic HDR", min: 0.0, max: 1.0, step: 0.01 }).on("change", (ev) => {
-        finalMaterial.uniforms.uFilmicStrength.value = ev.value;
-    });
-    hdrFolder.addBinding(params, "redshiftStrength", { label: "Redshift", min: 0.0, max: 1.0, step: 0.01 }).on("change", (ev) => {
-        finalMaterial.uniforms.uRedshiftStrength.value = ev.value;
-    });
-    hdrFolder.addBinding(params, "glowStrength", { label: "Plasma Glow", min: 0.0, max: 1.5, step: 0.01 }).on("change", (ev) => {
-        finalMaterial.uniforms.uGlowStrength.value = ev.value;
-    });
-    hdrFolder.addBinding(params, "glowRadius", { label: "Glow Spread", min: 0.5, max: 5.0, step: 0.1 }).on("change", (ev) => {
-        bloomUpMaterial.uniforms.uRadius.value = ev.value;
-    });
-    hdrFolder.addBinding(params, "glowThreshold", { label: "Glow Threshold", min: 0.4, max: 2.5, step: 0.02 }).on("change", (ev) => {
-        bloomDownMaterial.uniforms.uThreshold.value = ev.value;
-    });
 
     const cameraIntroFolder = pane.addFolder({ title: "Camera Intro (GSAP)" });
     cameraIntroFolder.addBinding(params, "introDuration", { label: "Duration (s)", min: 1.5, max: 9.0, step: 0.1 });
@@ -666,6 +811,25 @@ const tick = () => {
     discMaterial.uniforms.uTime.value = elapsedTime;
     particlesMaterial.uniforms.uTime.value = elapsedTime;
 
+    // Occasional background shooting star scheduler + zero-draw-call idle culling
+    if (params.shootingStarsEnabled) {
+        if (elapsedTime >= nextShootingStarTime) {
+            spawnShootingStar(elapsedTime);
+            if (Math.random() < params.shootingStarBurstChance) {
+                spawnShootingStar(elapsedTime, 0.25 + Math.random() * 0.45);
+            }
+            const jitter = 0.65 + Math.random() * 0.7;
+            nextShootingStarTime = elapsedTime + params.shootingStarInterval * jitter;
+        }
+        const hasActiveMeteors = elapsedTime < ssActiveUntil;
+        shootingStarsMesh.visible = hasActiveMeteors;
+        if (hasActiveMeteors) {
+            shootingStarsMaterial.uniforms.uTime.value = elapsedTime;
+        }
+    } else if (shootingStarsMesh.visible) {
+        shootingStarsMesh.visible = false;
+    }
+
     // Billboard distortion active plane toward the camera
     distortionActive.lookAt(camera.position);
 
@@ -686,15 +850,6 @@ const tick = () => {
     renderer.setRenderTarget(distortionRenderTarget);
     renderer.render(distortionScene, camera);
 
-    // Pass 2b: Ultra-light 1/4 & 1/8 Dual-Kawase HDR Glow (skipped when glowStrength == 0)
-    if (params.glowStrength > 0.001) {
-        renderer.setRenderTarget(bloomDownRenderTarget);
-        renderer.render(bloomDownScene, finalCamera);
-
-        renderer.setRenderTarget(bloomUpRenderTarget);
-        renderer.render(bloomUpScene, finalCamera);
-    }
-
     // Pass 3: Final Composition
     renderer.setRenderTarget(null);
     renderer.render(finalScene, finalCamera);
@@ -711,9 +866,12 @@ tick();
 
 //! Resize
 window.addEventListener("resize", () => {
+    const activeTier = detectDeviceTier();
+    perfStats.tier = activeTier.toUpperCase();
+
     sizes.width = window.innerWidth;
     sizes.height = window.innerHeight;
-    sizes.pixelRatio = Math.min(window.devicePixelRatio, isMobile ? 1.25 : 2);
+    sizes.pixelRatio = Math.min(window.devicePixelRatio, getMaxPixelRatio(activeTier));
 
     camera.aspect = sizes.width / sizes.height;
     camera.updateProjectionMatrix();
@@ -730,14 +888,4 @@ window.addEventListener("resize", () => {
         Math.max(1, Math.floor(sizes.width * 0.5)),
         Math.max(1, Math.floor(sizes.height * 0.5)),
     );
-    bloomDownRenderTarget.setSize(
-        Math.max(1, Math.floor(sizes.width * 0.25)),
-        Math.max(1, Math.floor(sizes.height * 0.25)),
-    );
-    bloomUpRenderTarget.setSize(
-        Math.max(1, Math.floor(sizes.width * 0.125)),
-        Math.max(1, Math.floor(sizes.height * 0.125)),
-    );
-    bloomDownMaterial.uniforms.uTexelSize.value.set(1 / spaceRenderTarget.width, 1 / spaceRenderTarget.height);
-    bloomUpMaterial.uniforms.uTexelSize.value.set(1 / bloomDownRenderTarget.width, 1 / bloomDownRenderTarget.height);
 });
